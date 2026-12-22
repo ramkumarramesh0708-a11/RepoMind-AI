@@ -1,4 +1,5 @@
 import {
+  getCommits,
   getFileContent,
   getLanguages,
   getReadme,
@@ -136,4 +137,10 @@ export const fetchRepoFile = async ({ repoUrl, filePath }) => {
     repository: { fullName: repository.full_name, defaultBranch: branch },
     file,
   };
+};
+
+export const fetchRepoCommits = async ({ repoUrl, perPage = 20 }) => {
+  const { owner, repo, canonicalUrl } = parseGitHubRepoUrl(repoUrl);
+  const commits = await getCommits({ owner, repo, perPage });
+  return { owner, repo, canonicalUrl, commits };
 };

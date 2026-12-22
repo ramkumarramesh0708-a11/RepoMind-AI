@@ -1,7 +1,7 @@
-import { env } from '../config/env.js';
+﻿import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { HttpError } from '../utils/httpError.js';
-import { fetchRepoFile, fetchRepoSnapshot } from './repoService.js';
+import { fetchRepoCommits, fetchRepoFile, fetchRepoSnapshot } from './repoService.js';
 
 const truncate = (text, max = 12000) => {
   if (!text) return '';
@@ -583,5 +583,409 @@ export const chatAboutRepo = async ({ repoUrl, message, history = [] }) => {
     source: 'heuristic',
     repository: { fullName: snapshot.repository.fullName, url: snapshot.canonicalUrl },
     reply: answerFromSnapshot(snapshot, message),
+  };
+};
+
+const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+
+export const getHealthScore = async ({ repoUrl }) => {
+  const snapshot = await fetchRepoSnapshot(repoUrl);
+  const repo = snapshot.repository;
+  const tree = snapshot.tree || [];
+  const keyFiles = snapshot.keyFiles || [];
+  const hasReadme = Boolean(snapshot.readme);
+  const hasLicense = Boolean(repo.license);
+  const hasDescription = Boolean(repo.description);
+  const hasTopics = Array.isArray(repo.topics) && repo.topics.length > 0;
+  const hasTests = tree.some((t) => /(^|\/)(__tests__|tests?|spec)\b/i.test(t.path));
+  const hasCi = tree.some((t) => /(^|\/)\.github\/workflows\//i.test(t.path) || /gitlab-ci|jenkinsfile|azure-pipelines/i.test(t.path));
+  const hasPackage = keyFiles.includes('package.json') || keyFiles.includes('pyproject.toml') || keyFiles.includes('requirements.txt') || keyFiles.includes('go.mod') || keyFiles.includes('Cargo.toml');
+  const hasDocker = keyFiles.includes('Dockerfile') || keyFiles.includes('docker-compose.yml') || keyFiles.includes('docker-compose.yaml');
+  const hasEnvExample = keyFiles.includes('.env.example') || tree.some((t) => t.path.endsWith('.env.example'));
+  const hasSrcStructure = tree.some((t) => /^(src|client|server|app|api)\//.test(t.path));
+  const recentDays = repo.updatedAt ? Math.floor((Date.now() - new Date(repo.updatedAt).getTime()) / 86400000) : null;
+  const recentlyUpdated = recentDays !== null ? recentDays <= 180 : false;
+
+  const checks = [
+    { label: 'README present', score: hasReadme ? 15 : 0, max: 15, ok: hasReadme, detail: hasReadme ? 'README found.' : 'No README detected.' },
+    { label: 'License', score: hasLicense ? 10 : 0, max: 10, ok: hasLicense, detail: hasLicense ? `License: ${repo.license}` : 'No license detected.' },
+    { label: 'Description & topics', score: (hasDescription ? 5 : 0) + (hasTopics ? 5 : 0), max: 10, ok: hasDescription || hasTopics, detail: `${hasDescription ? 'Description set.' : 'Missing description.'} ${hasTopics ? `Topics: ${repo.topics.length}.` : 'No topics.'}` },
+    { label: 'Project structure', score: hasSrcStructure ? 10 : 3, max: 10, ok: hasSrcStructure, detail: hasSrcStructure ? 'Recognizable source structure found.' : 'No common src/client/server structure detected.' },
+    { label: 'Tests', score: hasTests ? 15 : 0, max: 15, ok: hasTests, detail: hasTests ? 'Test files/folders detected.' : 'No test files detected.' },
+    { label: 'CI/CD', score: hasCi ? 10 : 0, max: 10, ok: hasCi, detail: hasCi ? 'CI workflow/config detected.' : 'No CI workflow detected.' },
+    { label: 'Package/build config', score: hasPackage ? 10 : 0, max: 10, ok: hasPackage, detail: hasPackage ? 'Build/package config detected.' : 'No common package/build config detected.' },
+    { label: 'Environment template', score: hasEnvExample ? 5 : 0, max: 5, ok: hasEnvExample, detail: hasEnvExample ? '.env.example detected.' : 'No .env.example detected.' },
+    { label: 'Containerization', score: hasDocker ? 5 : 0, max: 5, ok: hasDocker, detail: hasDocker ? 'Docker config detected.' : 'No Docker config detected.' },
+    { label: 'Recent maintenance', score: recentlyUpdated ? 10 : 3, max: 10, ok: recentlyUpdated, detail: recentDays === null ? 'Update date unknown.' : `Last updated ${recentDays} day(s) ago.` },
+  ];
+
+  const total = clamp(checks.reduce((sum, c) => sum + c.score, 0), 0, 100);
+  const grade = total >= 90 ? 'A' : total >= 80 ? 'B' : total >= 70 ? 'C' : total >= 60 ? 'D' : 'F';
+  const recommendations = checks.filter((c) => !c.ok).map((c) => `Improve: ${c.label}. ${c.detail}`);
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: repo.fullName, url: snapshot.canonicalUrl, defaultBranch: repo.defaultBranch },
+    score: total,
+    grade,
+    checks,
+    recommendations: recommendations.slice(0, 8),
+    summary: `${repo.fullName} scored ${total}/100 (${grade}) based on repository metadata and structure signals.`,
+  };
+};
+
+
+const SECURITY_RULES = [
+  { id: 'hardcoded-secret', re: /\b(api[_-]?key|secret|password|token)\b\s*[:=]\s*['"][^'"]{6,}['"]/gi, severity: 'high', message: 'Possible hardcoded secret.' },
+  { id: 'eval', re: /\beval\s*\(|new Function\s*\(/g, severity: 'high', message: 'Dynamic code execution (eval/new Function).' },
+  { id: 'sql-concat', re: /(SELECT|INSERT|UPDATE|DELETE).{0,80}(\+|\$\{)/gi, severity: 'high', message: 'Possible SQL query string concatenation.' },
+  { id: 'dangerous-html', re: /dangerouslySetInnerHTML|innerHTML\s*=/g, severity: 'medium', message: 'Potential XSS sink (raw HTML injection).' },
+  { id: 'child-process', re: /\b(exec\(|execSync\(|spawn\(|spawnSync\(|child_process)\b/g, severity: 'medium', message: 'Process execution detected; validate inputs.' },
+  { id: 'insecure-http', re: /http:\/\/[^\s'"`)]+/g, severity: 'low', message: 'Insecure http:// URL found.' },
+  { id: 'weak-crypto', re: /\b(md5|sha1)\b/gi, severity: 'medium', message: 'Weak hash algorithm reference (MD5/SHA1).' },
+  { id: 'cors-star', re: /origin\s*:\s*['"]\*['"]|Access-Control-Allow-Origin\s*[:=]\s*['"]\*['"]/g, severity: 'medium', message: 'Wildcard CORS detected.' },
+];
+
+const scanContent = (content, filePath, rules = SECURITY_RULES) => {
+  const findings = [];
+  const lines = (content || '').split(/\r?\n/);
+  for (const rule of rules) {
+    rule.re.lastIndex = 0;
+    let match;
+    while ((match = rule.re.exec(content)) !== null) {
+      const line = content.slice(0, match.index).split(/\r?\n/).length;
+      findings.push({
+        severity: rule.severity,
+        rule: rule.id,
+        message: rule.message,
+        filePath,
+        line,
+        snippet: (lines[line - 1] || '').trim().slice(0, 200),
+      });
+      if (findings.length >= 100) return findings;
+    }
+  }
+  return findings;
+};
+
+export const securityScan = async ({ repoUrl, filePath }) => {
+  const snapshot = await fetchRepoSnapshot(repoUrl);
+  const targets = [];
+  if (filePath) {
+    const fileRes = await fetchRepoFile({ repoUrl, filePath });
+    targets.push(fileRes.file);
+  } else {
+    const candidatePaths = (snapshot.tree || [])
+      .filter((t) => t.type === 'blob')
+      .map((t) => t.path)
+      .filter((p) => /\.(js|jsx|ts|tsx|mjs|cjs|py|go|java|rb|php|cs|html)$/i.test(p))
+      .filter((p) => !/node_modules|dist\/|build\/|\.min\./i.test(p))
+      .slice(0, 5);
+    for (const p of candidatePaths) {
+      try {
+        const fileRes = await fetchRepoFile({ repoUrl, filePath: p });
+        targets.push(fileRes.file);
+      } catch {
+        // skip unreadable files
+      }
+    }
+  }
+
+  const findings = [];
+  for (const file of targets) {
+    findings.push(...scanContent(file.content || '', file.path));
+  }
+
+  const counts = { high: 0, medium: 0, low: 0 };
+  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+  const riskScore = clamp(100 - (counts.high * 15 + counts.medium * 7 + counts.low * 2), 0, 100);
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: snapshot.repository.fullName, url: snapshot.canonicalUrl },
+    scannedFiles: targets.map((t) => ({ path: t.path, size: t.size })),
+    summary: `Scanned ${targets.length} file(s). Found ${findings.length} potential security issue(s).`,
+    riskScore,
+    counts,
+    findings: findings.slice(0, 100),
+  };
+};
+
+export const codeReview = async ({ repoUrl, filePath }) => {
+  if (!filePath) throw new HttpError(400, 'filePath is required.');
+  const { file, repository, canonicalUrl, branch } = await fetchRepoFile({ repoUrl, filePath });
+  const securityFindings = scanContent(file.content || '', file.path);
+  const lines = (file.content || '').split(/\r?\n/);
+  const longLines = lines
+    .map((l, i) => ({ line: i + 1, length: l.length }))
+    .filter((l) => l.length > 140)
+    .slice(0, 5);
+
+  const suggestions = [];
+  if (securityFindings.some((f) => f.rule === 'console-log')) {
+    suggestions.push({
+      title: 'Remove debug logging',
+      filePath: file.path,
+      before: "console.log('debug', value);",
+      after: "// Use a structured logger at appropriate level (debug/info) and avoid logging sensitive data.",
+      reason: 'Prevents noisy logs and accidental data leakage.',
+    });
+  }
+  if (securityFindings.some((f) => f.rule === 'hardcoded-secret')) {
+    suggestions.push({
+      title: 'Move secret to environment variable',
+      filePath: file.path,
+      before: "const apiKey = 'sk_live_xxxxx';",
+      after: "const apiKey = process.env.API_KEY;\nif (!apiKey) throw new Error('API_KEY is required');",
+      reason: 'Secrets must not be committed in source code.',
+    });
+  }
+  if (longLines.length > 0) {
+    suggestions.push({
+      title: 'Break up long lines',
+      filePath: file.path,
+      before: 'const result = veryLongExpression(/* ... */); // > 140 chars',
+      after: 'const result = veryLongExpression(\n  /* split arguments for readability */\n);',
+      reason: 'Improves readability and reviewability.',
+    });
+  }
+  if (suggestions.length === 0) {
+    suggestions.push({
+      title: 'Add explicit input/error handling where needed',
+      filePath: file.path,
+      before: 'const data = await fetchData(input);\nreturn data.value;',
+      after: 'if (!input) throw new Error("input is required");\nconst data = await fetchData(input);\nif (!data || typeof data.value !== "string") {\n  throw new Error("Unexpected response shape");\n}\nreturn data.value;',
+      reason: 'Defensive checks make failures easier to diagnose.',
+    });
+  }
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: repository.fullName, url: canonicalUrl, branch },
+    file: { path: file.path, size: file.size, url: file.url, truncated: file.truncated },
+    summary: `Code review completed for ${file.path}. Found ${securityFindings.length} potential issue(s) and ${suggestions.length} suggestion(s).`,
+    quality: {
+      lines: lines.length,
+      nonEmptyLines: lines.filter((l) => l.trim()).length,
+      longLineCount: longLines.length,
+    },
+    findings: securityFindings.slice(0, 50),
+    suggestions,
+  };
+};
+
+export const getKnowledgeGraph = async ({ repoUrl }) => {
+  const snapshot = await fetchRepoSnapshot(repoUrl);
+  const tree = snapshot.tree || [];
+  const nodes = [];
+  const edges = [];
+  const addNode = (id, label, type, meta = {}) => {
+    if (nodes.some((n) => n.id === id)) return;
+    nodes.push({ id, label, type, ...meta });
+  };
+  const addEdge = (source, target, label = 'contains') => {
+    if (!source || !target || source === target) return;
+    const key = `${source}|${target}|${label}`;
+    if (edges.some((e) => `${e.source}|${e.target}|${e.label}` === key)) return;
+    edges.push({ source, target, label });
+  };
+
+  const repoId = `repo:${snapshot.repository.fullName}`;
+  addNode(repoId, snapshot.repository.fullName, 'repo');
+
+  const topDirs = Array.from(new Set(tree.map((t) => t.path.split('/')[0]).filter(Boolean))).slice(0, 20);
+  for (const dir of topDirs) {
+    const id = `dir:${dir}`;
+    addNode(id, dir, 'directory');
+    addEdge(repoId, id, 'contains');
+  }
+
+  for (const file of (snapshot.keyFiles || []).slice(0, 20)) {
+    const id = `file:${file}`;
+    addNode(id, file, 'file');
+    const top = file.split('/')[0];
+    if (topDirs.includes(top)) addEdge(`dir:${top}`, id, 'contains');
+    else addEdge(repoId, id, 'contains');
+  }
+
+  for (const lang of (snapshot.languages || []).slice(0, 6)) {
+    const id = `lang:${lang.name}`;
+    addNode(id, `${lang.name} (${lang.percent}%)`, 'language');
+    addEdge(repoId, id, 'uses');
+  }
+
+  // Try to enrich with package.json dependencies (real data)
+  const packagePath = (snapshot.tree || []).find((t) => t.path === 'package.json' || t.path.endsWith('/package.json'))?.path;
+  if (packagePath) {
+    try {
+      const pkgFile = await fetchRepoFile({ repoUrl, filePath: packagePath });
+      const pkg = JSON.parse(pkgFile.file.content || '{}');
+      const deps = Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }).slice(0, 12);
+      for (const dep of deps) {
+        const id = `dep:${dep}`;
+        addNode(id, dep, 'dependency');
+        addEdge(repoId, id, 'depends_on');
+      }
+    } catch {
+      // ignore package parsing/fetch issues
+    }
+  }
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: snapshot.repository.fullName, url: snapshot.canonicalUrl },
+    stats: { nodes: nodes.length, edges: edges.length },
+    nodes: nodes.slice(0, 120),
+    edges: edges.slice(0, 200),
+  };
+};
+
+export const getCommitIntelligence = async ({ repoUrl }) => {
+  const { commits, canonicalUrl, owner, repo } = await fetchRepoCommits({ repoUrl, perPage: 20 });
+  const byAuthor = {};
+  let bugFixes = 0;
+  let features = 0;
+  let docs = 0;
+  let chores = 0;
+  const recent = commits.slice(0, 20).map((c) => {
+    const msg = c.message || '';
+    const lower = msg.toLowerCase();
+    if (/\b(fix|bug|hotfix|patch)\b/.test(lower)) bugFixes += 1;
+    else if (/\b(feat|feature|add|implement)\b/.test(lower)) features += 1;
+    else if (/\b(doc|readme)\b/.test(lower)) docs += 1;
+    else if (/\b(chore|refactor|ci|build|deps)\b/.test(lower)) chores += 1;
+    byAuthor[c.author] = (byAuthor[c.author] || 0) + 1;
+    return { ...c, message: msg.split('\n')[0].slice(0, 140) };
+  });
+
+  const topAuthors = Object.entries(byAuthor)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([name, count]) => ({ name, count }));
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: `${owner}/${repo}`, url: canonicalUrl },
+    summary: `Analyzed ${recent.length} recent commits. Feature-related: ${features}, fixes: ${bugFixes}, docs: ${docs}, chores/refactors: ${chores}.`,
+    stats: { total: recent.length, features, bugFixes, docs, chores },
+    topAuthors,
+    commits: recent,
+  };
+};
+
+export const generateTests = async ({ repoUrl, filePath }) => {
+  if (!filePath) throw new HttpError(400, 'filePath is required.');
+  const { file, repository, canonicalUrl, branch } = await fetchRepoFile({ repoUrl, filePath });
+  const symbols = extractSymbols(file.content || '');
+  const isReact = /\.(jsx|tsx)$/.test(file.path) || /from\s+['"]react['"]/.test(file.content || '');
+  const isApi = /express|router|req,\s*res|Request|Response/.test(file.content || '');
+  const baseName = file.path.split('/').pop().replace(/\.[^.]+$/, '');
+
+  let testCode = '';
+  if (isReact) {
+    testCode = `import { render, screen } from '@testing-library/react';
+import { describe, it, expect } from 'vitest';
+import ${baseName} from './${baseName}';
+
+describe('${baseName}', () => {
+  it('renders without crashing', () => {
+    render(<${baseName} />);
+    // Replace with a real assertion based on component output
+    expect(document.body).toBeTruthy();
+  });
+});
+`;
+  } else if (isApi) {
+    testCode = `import { describe, it, expect } from 'vitest';
+// import request from 'supertest';
+// import { createApp } from '../app.js';
+
+describe('${baseName} API', () => {
+  it('returns a success response for a valid request', async () => {
+    // const app = createApp();
+    // const res = await request(app).get('/api/health');
+    // expect(res.status).toBe(200);
+    expect(true).toBe(true);
+  });
+
+  it('rejects invalid input', async () => {
+    // Add a request with invalid body and assert 400 response
+    expect(true).toBe(true);
+  });
+});
+`;
+  } else {
+    const symbolNames = symbols.length ? symbols.map((s) => s.name).slice(0, 3) : [baseName];
+    testCode = `import { describe, it, expect } from 'vitest';
+// import { ${symbolNames.join(', ')} } from './${baseName}';
+
+describe('${baseName}', () => {
+${symbolNames.map((name) => `  it('handles expected behavior for ${name}', () => {
+    // Arrange
+    // const input = ...;
+
+    // Act
+    // const result = ${name}(input);
+
+    // Assert
+    // expect(result).toEqual(expected);
+    expect(true).toBe(true);
+  });`).join('\n\n')}
+});
+`;
+  }
+
+  const cases = [
+    { name: 'Happy path', description: `Valid input produces expected output for ${baseName}.` },
+    { name: 'Invalid input', description: 'Invalid/missing input is rejected or handled safely.' },
+    { name: 'Edge case', description: 'Boundary values and empty states behave correctly.' },
+  ];
+  if (symbols.length) cases.push({ name: 'Symbol coverage', description: `Cover key symbols: ${symbols.slice(0, 5).map((s) => s.name).join(', ')}.` });
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: repository.fullName, url: canonicalUrl, branch },
+    file: { path: file.path, size: file.size, url: file.url, truncated: file.truncated },
+    summary: `Generated a starter test plan and test scaffold for ${file.path}.`,
+    cases,
+    testCode,
+  };
+};
+
+export const runWorkflow = async ({ repoUrl, filePath }) => {
+  const [analysis, health, commits] = await Promise.all([
+    fetchRepoSnapshot(repoUrl).then(async (snapshot) => {
+      const summary = await summarizeSnapshot(snapshot);
+      return { repository: snapshot.repository.fullName, summary: summary.summary, source: summary.source };
+    }),
+    getHealthScore({ repoUrl }),
+    getCommitIntelligence({ repoUrl }),
+  ]);
+
+  let codeReviewResult = null;
+  let securityResult = null;
+  if (filePath) {
+    [codeReviewResult, securityResult] = await Promise.all([
+      codeReview({ repoUrl, filePath }),
+      securityScan({ repoUrl, filePath }),
+    ]);
+  } else {
+    securityResult = await securityScan({ repoUrl });
+  }
+
+  const steps = [
+    { id: 'analyze', title: 'Repository Analysis', status: 'done', output: analysis.summary },
+    { id: 'health', title: 'Health Score', status: 'done', output: `Score ${health.score}/100 (${health.grade})` },
+    { id: 'commits', title: 'Commit Intelligence', status: 'done', output: commits.summary },
+    { id: 'security', title: 'Security Scan', status: 'done', output: securityResult.summary },
+    { id: 'review', title: 'AI Code Review', status: codeReviewResult ? 'done' : 'skipped', output: codeReviewResult ? codeReviewResult.summary : 'Skipped (no file selected).' },
+  ];
+
+  return {
+    source: 'heuristic',
+    repository: { fullName: analysis.repository, url: (await fetchRepoSnapshot(repoUrl)).canonicalUrl },
+    summary: 'Multi-agent workflow completed using repository data and heuristic analysis agents.',
+    steps,
+    results: { health, commits, security: securityResult, codeReview: codeReviewResult },
   };
 };

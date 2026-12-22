@@ -53,3 +53,11 @@ export async function generateDocs(repoUrl) {
 export async function chatAboutRepo(repoUrl, message, history = []) {
   return postJson('/api/ai/chat', { repoUrl, message, history });
 }
+
+export async function getHealthScore(repoUrl) { return postJson('/api/ai/health-score', { repoUrl }); }
+export async function getCodeReview(repoUrl, filePath) { return postJson('/api/ai/code-review', { repoUrl, filePath }); }
+export async function getKnowledgeGraph(repoUrl) { return postJson('/api/ai/knowledge-graph', { repoUrl }); }
+export async function runWorkflow(repoUrl, filePath) { return postJson('/api/ai/workflow', filePath ? { repoUrl, filePath } : { repoUrl }); }
+export async function getSecurityScan(repoUrl, filePath) { return postJson('/api/ai/security-scan', filePath ? { repoUrl, filePath } : { repoUrl }); }
+export async function getCommitIntelligence(repoUrl) { return postJson('/api/ai/commits', { repoUrl }); }
+export async function generateTests(repoUrl, filePath) { return postJson('/api/ai/tests', { repoUrl, filePath }); }

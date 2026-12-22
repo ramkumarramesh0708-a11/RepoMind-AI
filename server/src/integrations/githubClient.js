@@ -90,6 +90,22 @@ export const getRepository = async ({ owner, repo }) => {
   return githubRequest(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
 };
 
+export const getCommits = async ({ owner, repo, perPage = 20 }) => {
+  const safePerPage = Math.min(Math.max(Number(perPage) || 20, 1), 30);
+  const data = await githubRequest(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?per_page=${safePerPage}`,
+  );
+  if (!Array.isArray(data)) return [];
+  return data.map((item) => ({
+    sha: item.sha,
+    shortSha: typeof item.sha === 'string' ? item.sha.slice(0, 7) : '',
+    message: item.commit?.message || '',
+    author: item.commit?.author?.name || item.author?.login || 'Unknown',
+    date: item.commit?.author?.date || null,
+    url: item.html_url || null,
+  }));
+};
+
 export const getLanguages = async ({ owner, repo }) => {
   return githubRequest(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/languages`);
 };

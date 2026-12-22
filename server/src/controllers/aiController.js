@@ -1,9 +1,16 @@
 import {
   chatAboutRepo,
+  codeReview,
   explainCode,
   findBugs,
   generateArchitecture,
   generateDocs,
+  generateTests,
+  getCommitIntelligence,
+  getHealthScore,
+  getKnowledgeGraph,
+  runWorkflow,
+  securityScan,
 } from '../services/aiService.js';
 import { fetchRepoFile } from '../services/repoService.js';
 
@@ -60,3 +67,10 @@ export const fileHandler = async (req, res, next) => {
     next(error);
   }
 };
+export const healthScoreHandler = async (req, res, next) => { try { res.status(200).json({ data: await getHealthScore(req.body) }); } catch (e) { next(e); } };
+export const codeReviewHandler = async (req, res, next) => { try { res.status(200).json({ data: await codeReview(req.body) }); } catch (e) { next(e); } };
+export const knowledgeGraphHandler = async (req, res, next) => { try { res.status(200).json({ data: await getKnowledgeGraph(req.body) }); } catch (e) { next(e); } };
+export const workflowHandler = async (req, res, next) => { try { res.status(200).json({ data: await runWorkflow(req.body) }); } catch (e) { next(e); } };
+export const securityScanHandler = async (req, res, next) => { try { res.status(200).json({ data: await securityScan(req.body) }); } catch (e) { next(e); } };
+export const commitsHandler = async (req, res, next) => { try { res.status(200).json({ data: await getCommitIntelligence(req.body) }); } catch (e) { next(e); } };
+export const testsHandler = async (req, res, next) => { try { res.status(200).json({ data: await generateTests(req.body) }); } catch (e) { next(e); } };
